@@ -1,0 +1,55 @@
+# Final project - REAL ROBOT (classroom arena)
+# Every node reads only its own section.
+# Write numbers with a decimal point (0.0, not 0) - parameters are typed.
+# TODO = measure tomorrow.
+
+final_core:
+  ros__parameters:
+    pose_a: [2.629, 0.110, -90.0]          # TODO [x, y, yaw_deg] - RViz Publish Point -> /clicked_point
+    pose_c: [2.622, -1.470, 90.4]          # TODO  marker range must be in camera view from here
+    via_c: [1.50, -0.55, -90.0,  1.90, -1.25, 0.0]
+    pick_marker_id: 0
+    place_marker_id: 1
+    skip_nav_to_a: false
+    nav_timeout: 90.0
+    parking_timeout: 60.0
+    arm_timeout: 30.0
+    backoff_after_pick: 0.3     # 그래도 C로 출발을 못 하면 0.3~0.35로
+    backoff_speed: 0.15
+
+aruco_tracker:
+  ros__parameters:
+    launch_mode: actual
+    image_topic: /camera/image_raw/compressed
+    image_type: compressed           # 'raw' -> image_topic: /camera/image_raw
+    camera_info_topic: /camera/camera_info
+    marker_dict: DICT_4X4_50
+    marker_size: 0.025               # TODO measure the black square
+
+aruco_parking:
+  ros__parameters:
+    #marker_lost_timeout: 2.0     # 0.5 → 1.5: 잠깐 검출이 끊겨도 놓친 걸로 안 봐요 (가장 중요)
+    #search_turn_speed: 0.15      # 0.3 → 0.15: 천천히 돌아야 흔들림이 적고 지나치지 않아요
+    #max_angular: 0.4             # 0.8 → 0.4: 정렬할 때 회전 속도 상한
+    #kp_turn: 0.6                 # 1.0 → 0.6: 정렬할 때 덜 급하게 돌아요
+    parking_distance: 0.15           # TODO = robot front (~0.07) + 0.10 - margin
+    straight_speed: 0.15
+    track_speed: 0.08
+    back_speed: 0.08
+    align_tolerance: 0.02
+    search_direction: 1.0            # +1 CCW, -1 CW
+    retry_parking: true
+    use_scan_stop: false             # TODO check /scan front with the arm in carry pose
+
+hsc_arm:
+  ros__parameters:
+    poses:
+      home:        [0.0, -1.0, 0.7, 0.3]
+      pick_above:  [0.0, -0.0859, -0.0644, 0.0414]   # 2번
+      pick_grasp:  [0.0, 0.3283, 0.0690, -0.5277]    # 1번
+      carry:       [0.0, -1.0, 0.7, 0.3]             # home 사용
+      place_above: [0.0, -0.0859, -0.0644, 0.0414]   # C에서 다시 잴 것 (임시)
+      place_down:  [0.0, 0.3283, 0.0690, -0.5277]    # C에서 다시 잴 것 (임시)
+    grip_open: 0.019
+    grip_close: -0.003
+    grip_effort: 5.0

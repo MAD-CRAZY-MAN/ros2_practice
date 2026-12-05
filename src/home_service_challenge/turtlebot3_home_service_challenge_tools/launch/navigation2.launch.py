@@ -43,7 +43,7 @@ def generate_launch_description():
             [
                 FindPackageShare('turtlebot3_home_service_challenge_tools'),
                 'map',
-                'map.yaml'
+                'final_map.yaml'
             ]
         )
     )

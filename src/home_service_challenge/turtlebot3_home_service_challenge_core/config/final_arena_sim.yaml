@@ -1,0 +1,50 @@
+# Final project - SIMULATION of OUR arena (worlds/arena.world, map = final_map)
+# Same A / C poses as the real robot. Markers in the sim world: pick = 0, place = 1
+# (ROBOTIS sim marker models scaled to the real size: DICT_5X5_250 pattern, 0.025 m).
+# Write numbers with a decimal point (0.0, not 0) - parameters are typed.
+
+final_core:
+  ros__parameters:
+    use_sim_time: true
+    pose_a: [2.629, 0.110, -90.0]     # same as final_real.yaml
+    pose_c: [2.622, -1.470, 90.4]
+    via_c: [1.50, -0.55, -90.0,  1.90, -1.25, 0.0]
+    pick_marker_id: 0
+    place_marker_id: 1
+    skip_nav_to_a: false
+    nav_timeout: 90.0
+    parking_timeout: 60.0
+    arm_timeout: 30.0
+    backoff_after_pick: 0.3
+    backoff_speed: 0.05
+
+aruco_tracker:
+  ros__parameters:
+    use_sim_time: true
+    launch_mode: simulation          # /pi_camera/image_raw/compressed
+    marker_dict: DICT_5X5_250
+    marker_size: 0.025               # same size as the real arena (black square)
+
+aruco_parking:
+  ros__parameters:
+    parking_distance: 0.26           # TODO = robot front (~0.07) + 0.10 - margin
+    straight_speed: 0.15
+    track_speed: 0.08
+    back_speed: 0.08
+    align_tolerance: 0.02
+    search_direction: 1.0            # +1 CCW, -1 CW
+    retry_parking: true
+    use_scan_stop: false             # TODO check /scan front with the arm in carry pose
+
+hsc_arm:
+  ros__parameters:
+    use_sim_time: true
+    poses:                           # sim: no object, arm moves in the air in front of the wall
+      home:        [0.0, -1.0, 0.7, 0.3]
+      pick_above:  [1.5708, 0.0553, -0.1849, 0.1296]
+      pick_grasp:  [1.5708, 0.1061, 0.2415, -0.3476]
+      carry:       [0.0, -1.0, 0.7, 0.3]
+      place_above: [1.5708, 0.0553, -0.1849, 0.1296]
+      place_down:  [1.5708, 0.1061, 0.2415, -0.3476]
+    grip_open: 0.01
+    grip_close: -0.01

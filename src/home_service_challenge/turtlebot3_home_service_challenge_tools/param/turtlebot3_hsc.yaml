@@ -135,8 +135,14 @@ controller_server:
       yaw_goal_tolerance: 0.087
     # DWB parameters
     FollowPath:
-      plugin: "dwb_core::DWBLocalPlanner"
-      debug_trajectory_details: True
+      plugin: "nav2_rotation_shim_controller::RotationShimController"   # 바꿈
+      primary_controller: "dwb_core::DWBLocalPlanner"                   # 추가
+      angular_dist_threshold: 0.785      # 45°보다 어긋나면 먼저 제자리 회전
+      forward_sampling_distance: 0.5     # 경로에서 이만큼 앞의 점을 보고 방향 결정
+      rotate_to_heading_angular_vel: 0.8 # 회전 속도 (rad/s)
+      max_angular_accel: 3.2
+      simulate_ahead_time: 1.0           # 회전하는 동안 충돌 검사
+      debug_trajectory_details: True     # 여기부터 기존 DWB 파라미터 그대로
       min_vel_x: 0.0
       min_vel_y: 0.0
       max_vel_x: 0.26
@@ -193,7 +199,7 @@ local_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        inflation_radius: 0.3
+        inflation_radius: 0.25
       voxel_layer:
         plugin: "nav2_costmap_2d::VoxelLayer"
         enabled: True
@@ -250,8 +256,8 @@ global_costmap:
         map_subscribe_transient_local: True
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
-        inflation_radius: 0.2
+        cost_scaling_factor: 2.5
+        inflation_radius: 0.25
       always_send_full_costmap: True
 
 map_server:

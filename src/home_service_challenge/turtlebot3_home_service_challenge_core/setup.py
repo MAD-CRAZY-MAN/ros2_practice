@@ -12,7 +12,9 @@ setup(
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name + '/launch', glob.glob('launch/*.launch.py')),
-        ('share/' + package_name + '/config', glob.glob('config/*.yaml'))
+        ('share/' + package_name + '/config', glob.glob('config/*.yaml')),
+        ('share/' + package_name + '/config', glob.glob('config/*.yaml')),
+        ('share/' + package_name + '/worlds', glob.glob('worlds/*.world'))   # 추가
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -36,6 +38,8 @@ setup(
         'console_scripts': [
             'home_service_challenge_core = \
                 turtlebot3_home_service_challenge_core.home_service_challenge_core:main',
+                'final_core = turtlebot3_home_service_challenge_core.final_core:main',   # 추가
+                'hsc_arm = turtlebot3_home_service_challenge_core.hsc_arm:main',         # 추가
         ],
     },
 )

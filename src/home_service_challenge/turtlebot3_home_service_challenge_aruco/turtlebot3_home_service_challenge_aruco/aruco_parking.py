@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-
-################################################################################
-# Copyright 2023 ROBOTIS CO., LTD.
+#
+# Copyright 2025 ROBOTIS CO., LTD.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,20 +13,36 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-################################################################################
-
+#
 # Authors: Leon Jung, Gilbert, ChanHyeong Lee
+# Modified for the final project (same algorithm as the original, see below):
+#   - every distance / speed / gain is a ROS parameter
+#   - marker "freshness": a marker counts as seen only when a NEW detection arrives
+#     (the original kept using the last TF forever after the marker left the image)
+#   - marker lost during the final approach -> drive the remaining distance on odometry
+#   - marker lost during alignment -> go back to searching
+#   - lateral offset already small -> skip the "move nearby" manoeuvre
+#   - optional LiDAR front stop
+#   - /target_marker_id = -1 cancels parking
+#   - fixed: set_init() no longer creates duplicate timers / TF buffers
+#
+# Sequence (top view, same as the original aruco_parking.py):
+#   search  : turn in place until the marker is detected
+#   align   : turn to face the marker
+#   nearby  : turn 90 deg, drive to the marker's normal line, turn back   (skipped if close to it)
+#   park    : drive towards the marker until it is parking_distance ahead (base_link x)
+#   retry   : back off and do align/nearby/park once more (optional)
 
-from enum import Enum
 import math
 
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
-import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.qos import QoSProfile
 from scipy.spatial.transform import Rotation
+from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Bool
 from std_msgs.msg import Int32
 import tf2_ros
@@ -38,414 +53,394 @@ class ArUcoParking(Node):
     def __init__(self):
         super().__init__('aruco_parking')
 
-        self.sub_odom_robot = self.create_subscription(
-            Odometry,
-            '/odom',
-            self.get_robot_odom,
-            qos_profile=QoSProfile(depth=10)
-        )
+        # ---------------- parameters ----------------
+        p = self.declare_parameter
+        p('parking_distance', 0.26)      # stop when marker is this far ahead of base_link [m]
+        p('straight_speed', 0.2)         # 'nearby' straight segment [m/s]
+        p('track_speed', 0.1)            # final approach [m/s]
+        p('back_speed', 0.1)             # retry back-off [m/s]
+        p('search_turn_speed', 0.3)      # turn speed while searching [rad/s]
+        p('search_direction', 1.0)       # +1: counter-clockwise (original), -1: clockwise
+        p('kp_turn', 1.0)
+        p('kp_track', 0.6)
+        p('max_angular', 1.0)            # clamp [rad/s]
+        p('align_tolerance', 0.01)       # [rad]
+        p('turn_tolerance', 0.05)        # [rad] for the 90 deg turns
+        p('skip_nearby_lateral', 0.03)   # skip 'nearby' if lateral offset < this [m]
+        p('retry_parking', True)         # do the second pass like the original
+        p('retry_backoff', 0.1)          # back-off distance before the second pass [m]
+        p('marker_lost_timeout', 0.5)    # no new detection for this long = lost [s]
+        p('search_after_lost', 3.0)      # align/park: wait this long for the marker before searching again [s]
+        p('confirm_detections', 2)       # after stopping, wait for this many NEW detections before trusting it
+        p('base_frame', 'base_link')
+        p('use_scan_stop', False)        # check /scan front values first (arm may hit the LiDAR)
+        p('scan_stop_range', 0.20)       # stop if a front LiDAR range is below this [m]
+        p('scan_front_half_angle', 10.0)  # front sector half width [deg]
 
-        self.sub_marker_id = self.create_subscription(
-            Int32,
-            '/target_marker_id',
-            self.marker_id_callback,
-            10
-        )
+        # ---------------- ROS interfaces ----------------
+        self.create_subscription(Odometry, '/odom', self.get_robot_odom, QoSProfile(depth=10))
+        self.create_subscription(Int32, '/target_marker_id', self.marker_id_callback, 10)
+        self.create_subscription(LaserScan, '/scan', self.scan_callback, qos_profile_sensor_data)
+        self.pub_cmd_vel = self.create_publisher(Twist, '/cmd_vel', QoSProfile(depth=10))
+        self.pub_is_completed_parking = self.create_publisher(Bool, '/is_parking_completed', 10)
 
-        self.pub_cmd_vel = self.create_publisher(
-            Twist,
-            '/cmd_vel',
-            qos_profile=QoSProfile(depth=10)
-        )
-
-        self.pub_is_completed_parking = self.create_publisher(
-            Bool,
-            '/is_parking_completed',
-            10
-        )
-
-        self.ParkingSequence = Enum(
-            'ParkingSequence',
-            'waiting search_parking_lot align_direction move_nearby_parking_lot \
-                parking retry stop initialization'
-        )
-
-        self.NearbySequence = Enum(
-            'NearbySequence',
-            'initial_turn go_straight turn_right parking'
-        )
-
-        self.target_marker_id = None
-        self.marker_frame = None
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
-        self.timer = self.create_timer(0.1, self.get_marker_odom)
 
-        self.current_nearby_sequence = self.NearbySequence.initial_turn.value
-        self.current_parking_sequence = self.ParkingSequence.waiting.value
+        # robot odometry (theta is accumulated, no wrap)
+        self.robot_x = 0.0
+        self.robot_y = 0.0
+        self.robot_theta = 0.0
+        self.prev_raw_theta = None
 
-        self.robot_2d_pose_x = .0
-        self.robot_2d_pose_y = .0
-        self.robot_2d_theta = .0
-        self.marker_2d_pose_x = .0
-        self.marker_2d_pose_y = .0
-        self.marker_2d_theta = .0
+        # marker (in base_link)
+        self.marker_frame = None
+        self.marker_x = 0.0
+        self.marker_y = 0.0
+        self.marker_theta = 0.0
+        self.last_marker_stamp = None
+        self.last_seen_time = None
 
-        self.parking_distance_to_marker = 0.26
+        self.det_theta = 0.0            # robot_theta when the last detection arrived
+        self.det_xy = (0.0, 0.0)        # robot position when the last detection arrived
+        self.detect_count = 0           # number of detections so far
+        self.confirm_from = None        # detect_count when the robot stopped to confirm alignment
+        self.state_count = 0            # detect_count when the current state started
+        self.state_time = None          # time when the current state started
 
-        self.previous_robot_2d_theta = .0
-        self.total_robot_2d_theta = .0
-        self.is_triggered = False
+        self.front_blocked = False
+        self.state = 'idle'
+        self.reset_sequence()
 
-        self.is_sequence_finished = False
-        self.is_parking_retried = False
+        self.create_timer(0.1, self.update_marker)
+        self.create_timer(0.1, self.run)
+        self.get_logger().info('aruco_parking ready - waiting for /target_marker_id')
 
-        self.is_odom_received = False
-        self.is_marker_pose_received = False
-
-        self.timer = self.create_timer(0.1, self._run)
+    # ================= callbacks =================
+    def p(self, name):
+        return self.get_parameter(name).value
 
     def marker_id_callback(self, msg):
-        if msg.data is not None:
-            self.target_marker_id = msg.data
-            self.get_logger().info('Start parking sequence')
-            self.marker_frame = f'ar_marker_{self.target_marker_id}'
-            self.current_parking_sequence = self.ParkingSequence.search_parking_lot.value
+        if msg.data < 0:
+            if self.state != 'idle':
+                self.get_logger().info('Parking cancelled')
+            self.stop()
+            self.marker_frame = None
+            self.state = 'idle'
+            return
+        self.marker_frame = f'ar_marker_{msg.data}'
+        # ignore detections that happened before this request
+        self.last_marker_stamp = self._lookup_stamp()
+        self.last_seen_time = None
+        self.reset_sequence()
+        self.set_state('search')
+        self.get_logger().info(f'Start parking to {self.marker_frame}')
 
-    def get_robot_odom(self, robot_odom_msg):
-        if not self.is_odom_received:
-            self.is_odom_received = True
-
-        pose_x, pose_y, theta = self.get_2D_robot_pose(robot_odom_msg)
-
-        self.robot_2d_pose_x = pose_x
-        self.robot_2d_pose_y = pose_y
-        self.robot_2d_theta = theta
-
-        if (self.robot_2d_theta - self.previous_robot_2d_theta) > 5.:
-            d_theta = (self.robot_2d_theta - self.previous_robot_2d_theta) - 2 * math.pi
-        elif (self.robot_2d_theta - self.previous_robot_2d_theta) < -5.:
-            d_theta = (self.robot_2d_theta - self.previous_robot_2d_theta) + 2 * math.pi
+    def get_robot_odom(self, msg):
+        q = msg.pose.pose.orientation
+        raw = Rotation.from_quat([q.x, q.y, q.z, q.w]).as_euler('xyz')[2]
+        if self.prev_raw_theta is not None:
+            d = raw - self.prev_raw_theta
+            d = math.atan2(math.sin(d), math.cos(d))
+            self.robot_theta += d
         else:
-            d_theta = (self.robot_2d_theta - self.previous_robot_2d_theta)
+            self.robot_theta = raw
+        self.prev_raw_theta = raw
+        self.robot_x = msg.pose.pose.position.x
+        self.robot_y = msg.pose.pose.position.y
 
-        self.total_robot_2d_theta = self.total_robot_2d_theta + d_theta
-        self.previous_robot_2d_theta = self.robot_2d_theta
+    def scan_callback(self, msg):
+        if not self.p('use_scan_stop'):
+            self.front_blocked = False
+            return
+        half = math.radians(self.p('scan_front_half_angle'))
+        limit = self.p('scan_stop_range')
+        blocked = False
+        for i, r in enumerate(msg.ranges):
+            if not (msg.range_min < r < msg.range_max):
+                continue
+            a = msg.angle_min + i * msg.angle_increment
+            a = math.atan2(math.sin(a), math.cos(a))
+            if abs(a) <= half and r < limit:
+                blocked = True
+                break
+        self.front_blocked = blocked
 
-        self.robot_2d_theta = self.total_robot_2d_theta
+    def _lookup_stamp(self):
+        if self.marker_frame is None:
+            return None
+        try:
+            t = self.tf_buffer.lookup_transform(
+                self.p('base_frame'), self.marker_frame, rclpy.time.Time())
+            return (t.header.stamp.sec, t.header.stamp.nanosec)
+        except Exception:
+            return None
 
-    def get_marker_odom(self):
+    def update_marker(self):
+        """Read the marker TF; only a new stamp counts as a fresh detection."""
         if self.marker_frame is None:
             return
-
-        result = self.get_2D_marker_pose()
-        if result is None:
-            return
-        pose_x, pose_y, theta = result
-
-        self.marker_2d_pose_x = pose_x
-        self.marker_2d_pose_y = pose_y
-        self.marker_2d_theta = theta - math.pi
-
-        self.is_marker_pose_received = True
-
-    def _run(self):
-        if self.marker_frame is not None:
-            self.fn_parking()
-
-    def fn_parking(self):
-        if self.current_parking_sequence == self.ParkingSequence.search_parking_lot.value:
-            self.is_sequence_finished = self.seq_find_goal()
-            if self.is_sequence_finished:
-                self.get_logger().info('Finished find goal sequence')
-                self.is_sequence_finished = False
-                self.current_parking_sequence = self.ParkingSequence.align_direction.value
-
-        elif self.current_parking_sequence == self.ParkingSequence.align_direction.value:
-            self.is_sequence_finished = self.seq_align_direction()
-            if self.is_sequence_finished:
-                self.get_logger().info('Finished align direction sequence')
-                self.is_sequence_finished = False
-                self.current_parking_sequence = self.ParkingSequence.move_nearby_parking_lot.value
-
-        elif self.current_parking_sequence == self.ParkingSequence.move_nearby_parking_lot.value:
-            self.is_sequence_finished = self.seq_move_nearby_parking_lot()
-            if self.is_sequence_finished:
-                self.get_logger().info('Finished move nearby parking lot sequence')
-                self.is_sequence_finished = False
-                self.current_parking_sequence = self.ParkingSequence.parking.value
-
-        elif self.current_parking_sequence == self.ParkingSequence.parking.value:
-            self.is_sequence_finished = self.seq_parking()
-            if self.is_sequence_finished:
-                self.is_sequence_finished = False
-                if self.is_parking_retried:
-                    self.get_logger().info('Finished parking sequence')
-                    self.current_parking_sequence = self.ParkingSequence.initialization.value
-                else:
-                    self.get_logger().info('--------------------')
-                    self.current_nearby_sequence = self.NearbySequence.initial_turn.value
-                    self.current_parking_sequence = self.ParkingSequence.retry.value
-
-        elif self.current_parking_sequence == self.ParkingSequence.retry.value:
-            self.is_sequence_finished = self.seq_retry_parking()
-            if self.is_sequence_finished:
-                self.get_logger().info('Start retry parking sequence')
-                self.is_sequence_finished = False
-                self.current_parking_sequence = self.ParkingSequence.align_direction.value
-
-        elif self.current_parking_sequence == self.ParkingSequence.initialization.value:
-            self.fn_stop()
-            self.get_logger().info('--------------------')
-            self.pub_parking_complete_msg()
-            self.current_parking_sequence = self.ParkingSequence.initialization.value
-            self.set_init()
-
-    def seq_find_goal(self):
-        if not self.is_marker_pose_received:
-            self.desired_angle_turn = -0.3
-            self.fn_turn(self.desired_angle_turn)
-        else:
-            self.fn_stop()
-            return True
-
-    def seq_align_direction(self):
-        desired_angle_turn = -1. * math.atan2(self.marker_2d_pose_y - 0, self.marker_2d_pose_x - 0)
-        self.fn_turn(desired_angle_turn)
-
-        if abs(desired_angle_turn) < 0.01:
-            self.fn_stop()
-            return True
-        else:
-            return False
-
-    def seq_move_nearby_parking_lot(self):
-        if self.current_nearby_sequence == self.NearbySequence.initial_turn.value:
-            if not self.is_triggered:
-                self.is_triggered = True
-                self.initial_robot_pose_theta = self.robot_2d_theta
-                self.initial_robot_pose_x = self.robot_2d_pose_x
-                self.initial_robot_pose_y = self.robot_2d_pose_y
-                self.initial_marker_pose_theta = self.marker_2d_theta
-                self.initial_marker_pose_x = self.marker_2d_pose_x
-
-            if self.initial_marker_pose_theta < 0.0:
-                desired_angle_turn = (math.pi / 2.0) + self.initial_marker_pose_theta - \
-                    (self.robot_2d_theta - self.initial_robot_pose_theta)
-            elif self.initial_marker_pose_theta > 0.0:
-                desired_angle_turn = -(math.pi / 2.0) + self.initial_marker_pose_theta - \
-                    (self.robot_2d_theta - self.initial_robot_pose_theta)
-            else:
-                desired_angle_turn = 0.0
-            desired_angle_turn = -1. * desired_angle_turn
-
-            self.fn_turn(desired_angle_turn)
-
-            if abs(desired_angle_turn) < 0.05:
-                self.fn_stop()
-                self.current_nearby_sequence = self.NearbySequence.go_straight.value
-                self.is_triggered = False
-
-        elif self.current_nearby_sequence == self.NearbySequence.go_straight.value:
-            dist_from_start = self.calculate_distance_points(
-                self.initial_robot_pose_x, self.robot_2d_pose_x,
-                self.initial_robot_pose_y, self.robot_2d_pose_y
-            )
-
-            desired_dist = self.initial_marker_pose_x * abs(
-                math.cos((math.pi / 2.) - self.initial_marker_pose_theta))
-            remained_dist = desired_dist - dist_from_start
-
-            self.fn_go_straight()
-            if remained_dist < 0.01:
-                self.fn_stop()
-                self.current_nearby_sequence = self.NearbySequence.turn_right.value
-
-        elif self.current_nearby_sequence == self.NearbySequence.turn_right.value:
-            if not self.is_triggered:
-                self.is_triggered = True
-                self.initial_robot_pose_theta = self.robot_2d_theta
-
-            if self.initial_marker_pose_theta < 0.0:
-                desired_angle_turn = -(math.pi / 2.0) + (
-                    self.robot_2d_theta - self.initial_robot_pose_theta)
-            elif self.initial_marker_pose_theta > 0.0:
-                desired_angle_turn = (math.pi / 2.0) + (
-                    self.robot_2d_theta - self.initial_robot_pose_theta)
-            else:
-                desired_angle_turn = 0.0
-
-            self.fn_turn(desired_angle_turn)
-
-            if abs(desired_angle_turn) < 0.05:
-                self.fn_stop()
-                self.current_nearby_sequence = self.NearbySequence.parking.value
-                self.is_triggered = False
-                return True
-
-        return False
-
-    def seq_parking(self):
-        desired_angle_turn = math.atan2(self.marker_2d_pose_y - 0, self.marker_2d_pose_x - 0)
-        self.fn_track_marker(-desired_angle_turn)
-        if abs(self.marker_2d_pose_x) < self.parking_distance_to_marker:
-            self.fn_stop()
-            return True
-        else:
-            return False
-
-    def seq_retry_parking(self):
-        desired_angle_turn = math.atan2(self.marker_2d_pose_y - 0, self.marker_2d_pose_x - 0)
-        self.fn_go_back(desired_angle_turn)
-        if abs(self.marker_2d_pose_x) > self.parking_distance_to_marker + 0.1:
-            self.fn_stop()
-            self.is_parking_retried = True
-            return True
-        else:
-            return False
-
-    def fn_stop(self):
-        twist = Twist()
-        twist.linear.x = 0.0
-        twist.linear.y = 0.0
-        twist.linear.z = 0.0
-        twist.angular.x = 0.0
-        twist.angular.y = 0.0
-        twist.angular.z = 0.0
-        self.pub_cmd_vel.publish(twist)
-
-    def fn_turn(self, theta):
-        Kp = 1.0
-        angular_z = Kp * theta
-
-        twist = Twist()
-        twist.linear.x = 0.0
-        twist.linear.y = 0.0
-        twist.linear.z = 0.0
-        twist.angular.x = 0.0
-        twist.angular.y = 0.0
-        twist.angular.z = -angular_z
-        self.pub_cmd_vel.publish(twist)
-
-    def fn_go_straight(self):
-        twist = Twist()
-        twist.linear.x = 0.2
-        twist.linear.y = 0.0
-        twist.linear.z = 0.0
-        twist.angular.x = 0.0
-        twist.angular.y = 0.0
-        twist.angular.z = 0.0
-        self.pub_cmd_vel.publish(twist)
-
-    def fn_go_back(self, theta):
-        Kp = 0.6
-
-        angular_z = Kp * theta
-
-        twist = Twist()
-        twist.linear.x = -0.1
-        twist.linear.y = 0.0
-        twist.linear.z = 0.0
-        twist.angular.x = 0.0
-        twist.angular.y = 0.0
-        twist.angular.z = -angular_z
-        self.pub_cmd_vel.publish(twist)
-
-    def fn_track_marker(self, theta):
-        Kp = 0.6
-
-        angular_z = Kp * theta
-
-        twist = Twist()
-        twist.linear.x = 0.1
-        twist.linear.y = 0.0
-        twist.linear.z = 0.0
-        twist.angular.x = 0.0
-        twist.angular.y = 0.0
-        twist.angular.z = -angular_z
-        self.pub_cmd_vel.publish(twist)
-
-    def get_2D_robot_pose(self, robot_odom_msg):
-        quaternion = (
-            robot_odom_msg.pose.pose.orientation.x,
-            robot_odom_msg.pose.pose.orientation.y,
-            robot_odom_msg.pose.pose.orientation.z,
-            robot_odom_msg.pose.pose.orientation.w)
-
-        r = Rotation.from_quat(quaternion)
-        euler_angles = r.as_euler('xyz', degrees=False)
-        theta = euler_angles[2]
-
-        theta = theta % (2 * np.pi)
-
-        pose_x = robot_odom_msg.pose.pose.position.x
-        pose_y = robot_odom_msg.pose.pose.position.y
-
-        return pose_x, pose_y, theta
-
-    def get_2D_marker_pose(self):
         try:
-            trans = self.tf_buffer.lookup_transform(
-                'base_link', self.marker_frame, rclpy.time.Time().to_msg())
+            t = self.tf_buffer.lookup_transform(
+                self.p('base_frame'), self.marker_frame, rclpy.time.Time())
         except Exception:
             return
+        stamp = (t.header.stamp.sec, t.header.stamp.nanosec)
+        if stamp == self.last_marker_stamp:
+            return
+        self.last_marker_stamp = stamp
+        self.last_seen_time = self.get_clock().now()
 
-        quaternion = (
-            trans.transform.rotation.x,
-            trans.transform.rotation.y,
-            trans.transform.rotation.z,
-            trans.transform.rotation.w
-        )
+        q = t.transform.rotation
+        yaw = Rotation.from_quat([q.x, q.y, q.z, q.w]).as_euler('xyz')[2]
+        theta = (yaw + math.pi / 2.0) % (2 * math.pi)       # same convention as the original
+        self.marker_x = t.transform.translation.x
+        self.marker_y = t.transform.translation.y
+        self.marker_theta = theta - math.pi
+        self.det_theta = self.robot_theta       # heading at the moment we received this detection
+        self.det_xy = (self.robot_x, self.robot_y)
+        self.detect_count += 1
 
-        rotation = Rotation.from_quat(quaternion)
-        euler_angles = rotation.as_euler('xyz', degrees=False)
-        theta = euler_angles[2]
-        theta = theta + np.pi / 2.
+    def lost_for(self):
+        if self.last_seen_time is None:
+            return 1e9
+        return (self.get_clock().now() - self.last_seen_time).nanoseconds * 1e-9
 
-        theta = theta % (2 * np.pi)
+    def marker_fresh(self):
+        return self.lost_for() < self.p('marker_lost_timeout')
 
-        pose_x = trans.transform.translation.x
-        pose_y = trans.transform.translation.y
+    def bearing_now(self):
+        """Marker bearing corrected by how much the robot has turned since that detection.
+        The camera image arrives late (Wi-Fi), so without this the robot keeps turning on an
+        old bearing, overshoots, loses the marker and falls back to search."""
+        b = math.atan2(self.marker_y, self.marker_x) - (self.robot_theta - self.det_theta)
+        return math.atan2(math.sin(b), math.cos(b))
 
-        return pose_x, pose_y, theta
+    def marker_x_now(self):
+        """Marker distance ahead, minus how far the robot drove since that detection."""
+        dx = self.robot_x - self.det_xy[0]
+        dy = self.robot_y - self.det_xy[1]
+        driven = dx * math.cos(self.det_theta) + dy * math.sin(self.det_theta)
+        return self.marker_x - driven
 
-    def calculate_distance_points(self, x1, x2, y1, y2):
-        return math.sqrt((x1 - x2) ** 2. + (y1 - y2) ** 2.)
+    def time_in_state(self):
+        if self.state_time is None:
+            return 0.0
+        return (self.get_clock().now() - self.state_time).nanoseconds * 1e-9
 
-    def pub_parking_complete_msg(self):
-        msg = Bool()
-        msg.data = True
-        self.pub_is_completed_parking.publish(msg)
+    # ================= state machine =================
+    def set_state(self, s):
+        if s != self.state:
+            self.get_logger().info(f'[parking] {self.state} -> {s}')
+            self.state_count = self.detect_count
+            self.state_time = self.get_clock().now()
+            self.confirm_from = None
+        self.state = s
 
-    def set_init(self):
-        self.get_logger().info('Initialize sequences')
-        self.target_marker_id = None
-        self.marker_frame = None
-        self.tf_buffer = tf2_ros.Buffer()
-        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
-        self.timer = self.create_timer(0.1, self.get_marker_odom)
+    def reset_sequence(self):
+        self.nearby_step = 'initial_turn'
+        self.triggered = False
+        self.retried = False
+        self.seg_start = None           # (x, y) where a distance segment started
+        self.seg_length = 0.0
 
-        self.current_nearby_sequence = self.NearbySequence.initial_turn.value
-        self.current_parking_sequence = self.ParkingSequence.waiting.value
+    def run(self):
+        s = self.state
+        if s == 'idle':
+            return
+        elif s == 'search':
+            self.do_search()
+        elif s == 'align':
+            self.do_align()
+        elif s == 'nearby':
+            self.do_nearby()
+        elif s == 'park':
+            self.do_park()
+        elif s == 'blind':
+            self.do_blind()
+        elif s == 'retry':
+            self.do_retry()
+        elif s == 'done':
+            self.stop()
+            self.pub_is_completed_parking.publish(Bool(data=True))
+            self.get_logger().info('Parking completed')
+            self.marker_frame = None
+            self.set_state('idle')
 
-        self.robot_2d_pose_x = .0
-        self.robot_2d_pose_y = .0
-        self.robot_2d_theta = .0
-        self.marker_2d_pose_x = .0
-        self.marker_2d_pose_y = .0
-        self.marker_2d_theta = .0
+    def do_search(self):
+        if self.marker_fresh():
+            self.stop()
+            self.set_state('align')
+        else:
+            self.cmd(0.0, self.p('search_direction') * self.p('search_turn_speed'))
 
-        self.previous_robot_2d_theta = .0
-        self.total_robot_2d_theta = .0
-        self.is_triggered = False
+    def do_align(self):
+        if self.detect_count == self.state_count:
+            # no detection since entering align (e.g. right after retry / blind):
+            # stand still and wait for a new image instead of searching immediately
+            self.stop()
+            if self.time_in_state() > self.p('search_after_lost'):
+                if self.retried:
+                    # second pass, marker still too close to see: never spin in front of the shelf.
+                    # drive back the distance we backed off and keep the first-pass result.
+                    self.get_logger().warn('second pass: marker not visible - return to first-pass spot')
+                    self.seg_start = (self.robot_x, self.robot_y)
+                    self.seg_length = self.p('retry_backoff')
+                    self.set_state('blind')
+                else:
+                    self.get_logger().warn('no marker after waiting - search again')
+                    self.set_state('search')
+            return
+        if self.lost_for() > self.p('search_after_lost'):
+            self.set_state('search')            # seen here, then really gone -> search again
+            return
+        if not self.marker_fresh():
+            self.stop()                          # briefly lost -> stop and wait, don't spin
+            self.confirm_from = None
+            return
+        bearing = self.bearing_now()
+        if abs(bearing) >= self.p('align_tolerance'):
+            self.confirm_from = None
+            self.cmd(0.0, self.p('kp_turn') * bearing)
+            return
+        # within tolerance: stop and wait for detections taken AFTER stopping
+        self.stop()
+        if self.confirm_from is None:
+            self.confirm_from = self.detect_count
+            return
+        if self.detect_count - self.confirm_from < self.p('confirm_detections'):
+            return
+        if abs(math.atan2(self.marker_y, self.marker_x)) >= self.p('align_tolerance'):
+            self.confirm_from = None             # fresh image says not aligned yet -> keep turning
+            return
+        if True:
+            lateral = abs(self.marker_x * math.sin(self.marker_theta))
+            if lateral < self.p('skip_nearby_lateral'):
+                self.get_logger().info(f'lateral {lateral:.3f} m small - skip nearby')
+                self.set_state('park')
+            else:
+                self.nearby_step = 'initial_turn'
+                self.triggered = False
+                self.set_state('nearby')
 
-        self.is_sequence_finished = False
-        self.is_parking_retried = False
+    def do_nearby(self):
+        """Same geometry as the original seq_move_nearby_parking_lot()."""
+        if self.nearby_step == 'initial_turn':
+            if not self.triggered:
+                self.triggered = True
+                self.init_robot_theta = self.robot_theta
+                self.init_x = self.robot_x
+                self.init_y = self.robot_y
+                self.init_marker_theta = self.marker_theta
+                self.init_marker_x = self.marker_x
+            t0 = self.init_marker_theta
+            turned = self.robot_theta - self.init_robot_theta
+            if t0 < 0.0:
+                d = (math.pi / 2.0) + t0 - turned
+            elif t0 > 0.0:
+                d = -(math.pi / 2.0) + t0 - turned
+            else:
+                d = 0.0
+            d = -d
+            self.cmd(0.0, -self.p('kp_turn') * d)
+            if abs(d) < self.p('turn_tolerance'):
+                self.stop()
+                self.nearby_step = 'go_straight'
+                self.triggered = False
 
-        self.is_odom_received = False
-        self.is_marker_pose_received = False
+        elif self.nearby_step == 'go_straight':
+            dist = math.hypot(self.robot_x - self.init_x, self.robot_y - self.init_y)
+            desired = self.init_marker_x * abs(math.sin(self.init_marker_theta))
+            if desired - dist < 0.01 or self.front_blocked:
+                self.stop()
+                self.nearby_step = 'turn_back'
+            else:
+                self.cmd(self.p('straight_speed'), 0.0)
 
-        self.timer = self.create_timer(0.1, self._run)
+        elif self.nearby_step == 'turn_back':
+            if not self.triggered:
+                self.triggered = True
+                self.init_robot_theta = self.robot_theta
+            turned = self.robot_theta - self.init_robot_theta
+            if self.init_marker_theta < 0.0:
+                d = -(math.pi / 2.0) + turned
+            elif self.init_marker_theta > 0.0:
+                d = (math.pi / 2.0) + turned
+            else:
+                d = 0.0
+            self.cmd(0.0, -self.p('kp_turn') * d)
+            if abs(d) < self.p('turn_tolerance'):
+                self.stop()
+                self.triggered = False
+                self.nearby_step = 'initial_turn'
+                self.set_state('park')
+
+    def do_park(self):
+        if self.front_blocked:
+            self.get_logger().warn('LiDAR front stop')
+            self.finish_pass()
+            return
+        if not self.marker_fresh():
+            if self.detect_count == self.state_count:
+                # no detection since entering park (e.g. right after 'nearby') -> wait, don't use old data
+                self.stop()
+                if self.time_in_state() > self.p('search_after_lost'):
+                    self.set_state('search')
+                return
+            # drive the remaining distance on odometry
+            self.seg_start = (self.robot_x, self.robot_y)
+            self.seg_length = max(0.0, self.marker_x_now() - self.p('parking_distance'))
+            self.get_logger().warn(f'marker lost - blind {self.seg_length:.3f} m')
+            self.set_state('blind')
+            return
+        if self.marker_x_now() < self.p('parking_distance'):
+            self.finish_pass()
+            return
+        self.cmd(self.p('track_speed'), self.p('kp_track') * self.bearing_now())
+
+    def do_blind(self):
+        if self.marker_fresh():
+            self.set_state('park')
+            return
+        traveled = math.hypot(self.robot_x - self.seg_start[0], self.robot_y - self.seg_start[1])
+        if traveled >= self.seg_length or self.front_blocked:
+            self.finish_pass()
+        else:
+            self.cmd(self.p('track_speed'), 0.0)
+
+    def finish_pass(self):
+        self.stop()
+        if self.p('retry_parking') and not self.retried:
+            self.seg_start = (self.robot_x, self.robot_y)
+            self.set_state('retry')
+        else:
+            self.set_state('done')
+
+    def do_retry(self):
+        traveled = math.hypot(self.robot_x - self.seg_start[0], self.robot_y - self.seg_start[1])
+        if traveled >= self.p('retry_backoff'):
+            self.stop()
+            self.retried = True
+            self.set_state('align')
+            return
+        w = 0.0
+        if self.marker_fresh():
+            w = -0.6 * math.atan2(self.marker_y, self.marker_x)   # same as original fn_go_back
+        self.cmd(-self.p('back_speed'), w)
+
+    # ================= motion helpers =================
+    def cmd(self, v, w):
+        if v > 0.0 and self.front_blocked:
+            v = 0.0
+        lim = self.p('max_angular')
+        w = max(-lim, min(lim, w))
+        t = Twist()
+        t.linear.x = float(v)
+        t.angular.z = float(w)
+        self.pub_cmd_vel.publish(t)
+
+    def stop(self):
+        self.pub_cmd_vel.publish(Twist())
 
 
 def main(args=None):
